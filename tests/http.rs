@@ -810,6 +810,7 @@ async fn tuples_wrap_an_application_response_type() {
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, laravel::validation::Validate)]
+#[validate(anyone)]
 struct NewPost {
     title: String,
 }
@@ -864,6 +865,30 @@ async fn malformed_json_is_a_bad_request() {
         .await
         .assert_status(400)
         .assert_header("content-type", "application/json");
+}
+
+#[tokio::test]
+async fn a_lone_surrogate_escape_is_invalid_json() {
+    use laravel::validation::Valid;
+
+    // RawValue accepts the escape, but decoding the string fails. Without rejecting
+    // it during body validation, Valid sees an empty object and answers 422.
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/posts", |Valid(post): Valid<NewPost>| async move { Json(post) });
+            });
+        })
+        .create();
+
+    app.post("/api/posts")
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .body(r#"{"title":"Loves \ud83d"}"#)
+        .await
+        .assert_status(400)
+        .assert_json_path_where("message", |message: String| message.starts_with("Invalid JSON body"));
 }
 
 #[tokio::test]

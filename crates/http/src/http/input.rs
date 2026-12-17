@@ -642,7 +642,9 @@ pub(crate) fn validate_raw_json(
                     }
                 }
                 Some(b'"') => {
-                    skip_json_string(bytes, &mut pos)?;
+                    // Same escape rules as keys: reject lone UTF-16 surrogates that RawValue
+                    // accepts but serde_json refuses when decoding the string later.
+                    scan_json_string_unescaped_len(src, &mut pos)?;
                     expect_value = false;
                 }
                 Some(b'n' | b't') => {
@@ -818,8 +820,8 @@ fn skip_json_string(bytes: &[u8], pos: &mut usize) -> Result<bool, Error> {
     Err(invalid_json(&"EOF while parsing a string"))
 }
 
-/// Scans a validated JSON string starting at `"` and returns its unescaped UTF-8 byte length
-/// without allocating.
+/// Scans a JSON string starting at `"` and returns its unescaped UTF-8 byte length without
+/// allocating. Also rejects lone UTF-16 surrogate escapes that `RawValue` accepts.
 fn scan_json_string_unescaped_len(src: &str, pos: &mut usize) -> Result<usize, Error> {
     let bytes = src.as_bytes();
     let start = *pos;
@@ -859,8 +861,14 @@ fn scan_json_string_unescaped_len(src: &str, pos: &mut usize) -> Result<usize, E
                 // Valid UTF-16 surrogate pair encodes a 4-byte UTF-8 scalar value.
                 i += 6;
                 len += 4;
+            } else if (0xD800..=0xDFFF).contains(&hex) {
+                // A lone surrogate passes RawValue syntax checks but fails when serde_json
+                // later decodes the string. Reject it here so the request stays a 400.
+                return Err(invalid_json(&"unexpected end of hex escape"));
             } else {
-                len += char::from_u32(u32::from(hex)).map_or(3, char::len_utf8);
+                len += char::from_u32(u32::from(hex))
+                    .expect("non-surrogate u16 is a Unicode scalar")
+                    .len_utf8();
             }
         } else {
             len += 1;
@@ -2206,6 +2214,31 @@ mod tests {
         let too_deep_raw: &serde_json::value::RawValue = serde_json::from_str(&too_deep).unwrap();
         let err = validate_raw_json(too_deep_raw, None).unwrap_err();
         assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn validate_raw_json_rejects_lone_surrogate_escapes() {
+        for json in [
+            r#"{"name":"\uD800"}"#,
+            r#"{"name":"\ud83d"}"#,
+            r#"{"bio":"Loves \ud83d"}"#,
+            r#"{"name":"\uDC00"}"#,
+            r#"{"name":"\uD800\u0041"}"#,
+        ] {
+            let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
+            let err = validate_raw_json(raw, None).unwrap_err();
+            assert_eq!(err.status(), http::StatusCode::BAD_REQUEST, "{json}");
+            assert!(
+                err.to_string().contains("Invalid JSON body"),
+                "unexpected error for {json}: {err}"
+            );
+        }
+
+        // A complete surrogate pair still validates and matches from_raw_json's budget.
+        let ok = r#"{"emoji":"\uD83D\uDE00"}"#;
+        let raw: &serde_json::value::RawValue = serde_json::from_str(ok).unwrap();
+        let (_, key_bytes) = from_raw_json(raw, None).unwrap();
+        assert_eq!(validate_raw_json(raw, None).unwrap(), key_bytes);
     }
 
     #[test]
