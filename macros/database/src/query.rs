@@ -38,7 +38,14 @@ enum Part {
 
 enum State {
     Sql,
-    Quote(char),
+    /// A quoted string or identifier. `backslashes` is true for PostgreSQL escape
+    /// strings (`E'...'` / `e'...'`), where `\` escapes the next character. Ordinary
+    /// SQL strings and identifiers use only doubled quotes, matching PostgreSQL and
+    /// SQLite (`standard_conforming_strings`).
+    Quote {
+        delimiter: char,
+        backslashes: bool,
+    },
     LineComment,
     BlockComment(usize),
     DollarQuote(String),
@@ -198,7 +205,10 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
                     state = State::BlockComment(1);
                     consumed = 2;
                 } else if matches!(ch, '\'' | '"' | '`') {
-                    state = State::Quote(ch);
+                    state = State::Quote {
+                        delimiter: ch,
+                        backslashes: ch == '\'' && is_escape_string_prefix(&text[..offset]),
+                    };
                 } else if ch == '$' {
                     if let Some(end) = remaining[1..].find('$') {
                         let tag = &remaining[1..end + 1];
@@ -220,14 +230,14 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
                     ));
                 }
             }
-            State::Quote(quote) => {
-                if ch == *quote {
-                    if remaining[ch.len_utf8()..].starts_with(*quote) {
+            State::Quote { delimiter, backslashes } => {
+                if ch == *delimiter {
+                    if remaining[ch.len_utf8()..].starts_with(*delimiter) {
                         consumed *= 2;
                     } else {
                         state = State::Sql;
                     }
-                } else if ch == '\\' {
+                } else if *backslashes && ch == '\\' {
                     consumed += remaining[1..].chars().next().map_or(0, char::len_utf8);
                 }
             }
@@ -268,6 +278,23 @@ fn parse_template(literal: &LitStr) -> syn::Result<Vec<Part>> {
 
 fn is_hash_comment(remaining: &str) -> bool {
     remaining.starts_with('#') && !remaining[1..].starts_with(['>', '-'])
+}
+
+/// True when `before` ends with a standalone `E` or `e`, so the next `'` opens a
+/// PostgreSQL escape string (`E'...'`) rather than an ordinary literal.
+fn is_escape_string_prefix(before: &str) -> bool {
+    let mut chars = before.chars().rev();
+    match chars.next() {
+        Some('e' | 'E') => match chars.next() {
+            None => true,
+            Some(previous) => !is_sql_word_char(previous),
+        },
+        _ => false,
+    }
+}
+
+fn is_sql_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii()
 }
 
 fn is_dollar_quote_tag(tag: &str) -> bool {
@@ -380,10 +407,55 @@ mod tests {
             "SELECT * FROM posts WHERE tags && ARRAY[{tag}] AND tags[{index}] = {tag}",
             "SELECT data #>> '{{a,b}}' FROM posts WHERE id = {tag}",
             "SELECT data #>> {path}, data #> {path}, data #- {path} FROM posts",
+            // Standard SQL: `'\\'` is a one-character string, so ESCAPE '\\' closes...
+            r#"SELECT * FROM users WHERE name LIKE {pattern} ESCAPE '\' AND team_id = {team_id}"#,
+            r#"SELECT replace(path, '\', '/') FROM files WHERE id = {id}"#,
+            // ...while PostgreSQL escape strings still treat `\` as an escape...
+            r#"SELECT E'a\'b', {value}"#,
+            r#"SELECT e'\n' || {value}"#,
         ] {
             let literal = LitStr::new(sql, Span::call_site());
             let input = syn::parse2(quote! { connection, #literal }).unwrap();
             assert!(expand(input).is_ok(), "rejected valid template: {sql}");
         }
+    }
+
+    #[test]
+    fn ordinary_strings_do_not_treat_backslash_as_escape() {
+        // Without the fix, the closing quote of ESCAPE '\' is consumed as escaped and
+        // `{team_id}` looks like it sits inside the string.
+        let sql = r#"SELECT * FROM users WHERE name LIKE {pattern} ESCAPE '\' AND id = {id}"#;
+        let literal = LitStr::new(sql, Span::call_site());
+        let parts = parse_template(&literal).expect("ESCAPE '\\' should parse");
+        let has_id = parts
+            .iter()
+            .any(|part| matches!(part, Part::Value(Expr::Path(path)) if path.path.is_ident("id")));
+        let has_pattern = parts
+            .iter()
+            .any(|part| matches!(part, Part::Value(Expr::Path(path)) if path.path.is_ident("pattern")));
+        assert!(has_pattern && has_id, "both bindings should stay outside quotes: {sql}");
+    }
+
+    #[test]
+    fn escape_strings_still_honor_backslash() {
+        // `\'` consumes the quote, so the string never closes.
+        for sql in [r#"SELECT E'text\'"#, r#"SELECT e'text\'"#] {
+            let literal = LitStr::new(sql, Span::call_site());
+            assert!(
+                parse_template(&literal).is_err(),
+                "E'...' should treat \\' as an escaped quote: {sql}"
+            );
+        }
+
+        // The same escape closes a quote that would end an ordinary string early.
+        let sql = r#"SELECT E'a\'b', {value}"#;
+        let literal = LitStr::new(sql, Span::call_site());
+        let parts = parse_template(&literal).expect("E'a\\'b' should parse");
+        assert!(
+            parts
+                .iter()
+                .any(|part| matches!(part, Part::Value(Expr::Path(path)) if path.path.is_ident("value"))),
+            "binding after an escape string should parse: {sql}"
+        );
     }
 }
